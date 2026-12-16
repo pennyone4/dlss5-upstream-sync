@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "chunk_size_bytes": 7340032,
+  "chunk_size_bytes": 3670016,
   "fallback_mirrors": [
     "https://ghfast.top/",
     "https://gh-proxy.org/",

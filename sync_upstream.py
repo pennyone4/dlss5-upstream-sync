@@ -245,6 +245,14 @@ def git_env() -> dict[str, str]:
     return env
 
 
+def to_text(val: str | bytes | None) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="replace")
+    return val
+
+
 def run_git(
     args: list[str],
     cwd: Path,
@@ -259,11 +267,13 @@ def run_git(
                 "-c",
                 "http.version=HTTP/1.1",
                 "-c",
+                "http.postBuffer=16777216",
+                "-c",
                 "http.connectTimeout=20",
                 "-c",
                 "http.lowSpeedLimit=1024",
                 "-c",
-                "http.lowSpeedTime=45",
+                "http.lowSpeedTime=30",
             ]
         )
     cmd.extend(args)
@@ -278,12 +288,12 @@ def run_git(
             timeout=timeout,
         )
     except subprocess.TimeoutExpired as exc:
-        out = ((exc.stdout or "") + "\n" + (exc.stderr or "")).strip()
+        out = (to_text(exc.stdout) + "\n" + to_text(exc.stderr)).strip()
         if redact:
             out = out.replace(redact, "***")
         raise RuntimeError(f"git {' '.join(args[:2])} timed out after {timeout}s: {out}")
     if proc.returncode != 0:
-        msg = (proc.stdout + "\n" + proc.stderr).strip()
+        msg = (to_text(proc.stdout) + "\n" + to_text(proc.stderr)).strip()
         if redact:
             msg = msg.replace(redact, "***")
         raise RuntimeError(f"git {' '.join(args[:2])} failed ({proc.returncode}): {msg}")
@@ -541,13 +551,13 @@ def main() -> int:
         run_git(["commit", "-m", f"chore(sync): init staging {manifest['generated_at']}"], stage_dir)
         push_with_retry(f"HEAD:{staging_branch}", force=True, label="README.md (staging init)", timeout=90)
 
-        # Step 2: Commit & push each part individually (<= 7 MiB each).
+        # Step 2: Commit & push each part individually (<= 3.5 MiB each, < 16 MiB postBuffer).
         for asset in new_assets:
             for part in asset["parts"]:
                 rel = part["path"]
                 run_git(["add", rel], stage_dir)
                 run_git(["commit", "-m", f"chore(sync): add {rel}"], stage_dir)
-                push_with_retry(f"HEAD:{staging_branch}", force=False, label=rel, timeout=180)
+                push_with_retry(f"HEAD:{staging_branch}", force=False, label=rel, timeout=120)
 
         # Step 3: Add upstream_manifest.json last, then atomically swap target branch.
         run_git(["add", "upstream_manifest.json"], stage_dir)
