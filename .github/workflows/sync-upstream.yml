@@ -1,0 +1,47 @@
+name: Sync Upstream Dependencies to Gitee Mirror
+
+on:
+  schedule:
+    # Every 4 hours (UTC) - fully automatic, zero manual maintenance
+    - cron: '17 */4 * * *'
+  workflow_dispatch:
+    inputs:
+      force_sync:
+        description: 'Force re-download and push even if upstream hashes did not change'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: sync-dlss5-upstream-mirror
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout sync scripts
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Sync GitHub releases to Gitee orphan mirror
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_OWNER: ${{ vars.GITEE_OWNER || 'pennyone' }}
+          GITEE_REPO: ${{ vars.GITEE_REPO || 'dlss5-upstream-mirror' }}
+          GITEE_USER: ${{ vars.GITEE_USER || 'pennyone' }}
+        run: |
+          FORCE_FLAG=""
+          if [ "${{ inputs.force_sync }}" = "true" ]; then
+            FORCE_FLAG="--force"
+          fi
+          python3 sync_upstream.py --config upstream_targets.json $FORCE_FLAG

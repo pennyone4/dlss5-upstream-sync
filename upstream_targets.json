@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "chunk_size_bytes": 7340032,
+  "fallback_mirrors": [
+    "https://ghfast.top/",
+    "https://gh-proxy.org/",
+    "https://gh-proxy.com/",
+    "https://ghproxy.net/"
+  ],
+  "targets": [
+    {
+      "key": "reframework",
+      "repo": "praydog/REFramework-nightly",
+      "asset_name": "REFramework.zip",
+      "validate": "reframework_zip"
+    },
+    {
+      "key": "mfg_unlock",
+      "repo": "mavismmg/MFGAdaUnlock-RenoDx",
+      "asset_name": "renodx-mfgunlock.addon64",
+      "validate": "pe64"
+    }
+  ]
+}
