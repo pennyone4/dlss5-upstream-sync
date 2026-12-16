@@ -273,7 +273,7 @@ def run_git(
                 "-c",
                 "http.lowSpeedLimit=1024",
                 "-c",
-                "http.lowSpeedTime=30",
+                "http.lowSpeedTime=60",
             ]
         )
     cmd.extend(args)
@@ -551,13 +551,13 @@ def main() -> int:
         run_git(["commit", "-m", f"chore(sync): init staging {manifest['generated_at']}"], stage_dir)
         push_with_retry(f"HEAD:{staging_branch}", force=True, label="README.md (staging init)", timeout=90)
 
-        # Step 2: Commit & push each part individually (<= 3.5 MiB each, < 16 MiB postBuffer).
+        # Step 2: Commit & push each part individually (<= 2 MiB each, < 16 MiB postBuffer).
         for asset in new_assets:
             for part in asset["parts"]:
                 rel = part["path"]
                 run_git(["add", rel], stage_dir)
                 run_git(["commit", "-m", f"chore(sync): add {rel}"], stage_dir)
-                push_with_retry(f"HEAD:{staging_branch}", force=False, label=rel, timeout=120)
+                push_with_retry(f"HEAD:{staging_branch}", force=False, label=rel, timeout=240)
 
         # Step 3: Add upstream_manifest.json last, then atomically swap target branch.
         run_git(["add", "upstream_manifest.json"], stage_dir)
