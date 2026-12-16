@@ -34,6 +34,10 @@ USER_AGENT = "DLSS5-PLUS-Upstream-Sync/1.0"
 DEFAULT_CHUNK_SIZE = 7 * 1024 * 1024  # 7 MiB (< Gitee ~10 MB raw limit)
 
 
+def log(msg: str) -> None:
+    print(msg, flush=True)
+
+
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest().lower()
 
@@ -116,6 +120,33 @@ def validate_payload(data: bytes, mode: str, asset_name: str) -> None:
                 raise RuntimeError(f"{asset_name}: extracted dinput8.dll missing MZ header")
 
 
+def fetch_remote_gitee_manifest(owner: str, repo: str, branch: str) -> dict[str, Any] | None:
+    url = f"https://gitee.com/{owner}/{repo}/raw/{branch}/upstream_manifest.json?t={int(time.time())}"
+    try:
+        raw = http_get_bytes(url, headers={"Cache-Control": "no-cache"}, timeout=20, retries=2)
+        return json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        log(f"[INFO] Remote Gitee manifest not available yet ({exc}); treating as initial sync.")
+        return None
+
+
+def verify_gitee_token_login(gitee_token: str, fallback_user: str) -> str:
+    if not gitee_token:
+        return fallback_user
+    url = f"https://gitee.com/api/v5/user?access_token={urllib.parse.quote(gitee_token, safe='')}"
+    try:
+        raw = http_get_bytes(url, timeout=20, retries=2)
+        info = json.loads(raw.decode("utf-8"))
+        login = str(info.get("login") or "").strip()
+        if login:
+            log(f"[INFO] Verified Gitee token belongs to account: {login}")
+            return login
+    except Exception as exc:
+        safe_err = str(exc).replace(gitee_token, "***")
+        raise RuntimeError(f"Gitee token validation failed: {safe_err}")
+    return fallback_user
+
+
 def load_existing_manifest(clone_dir: Path) -> dict[str, dict[str, Any]]:
     manifest_path = clone_dir / "upstream_manifest.json"
     if not manifest_path.is_file():
@@ -133,7 +164,7 @@ def load_existing_manifest(clone_dir: Path) -> dict[str, dict[str, Any]]:
         return {}
 
 
-def can_reuse_existing_asset(existing: dict[str, Any] | None, meta: dict[str, Any], clone_dir: Path) -> bool:
+def manifest_entry_matches(existing: dict[str, Any] | None, meta: dict[str, Any]) -> bool:
     if not existing:
         return False
     if existing.get("browser_download_url") != meta["browser_download_url"]:
@@ -146,10 +177,15 @@ def can_reuse_existing_asset(existing: dict[str, Any] | None, meta: dict[str, An
     if meta["sha256"] and existing_digest != f"sha256:{meta['sha256']}":
         return False
     parts = existing.get("parts") or []
-    if not parts:
+    return bool(parts) and sum(int(p.get("size") or 0) for p in parts) == meta["size"]
+
+
+def can_reuse_existing_asset(existing: dict[str, Any] | None, meta: dict[str, Any], clone_dir: Path) -> bool:
+    if not manifest_entry_matches(existing, meta):
         return False
+    assert existing is not None
     total = 0
-    for part in parts:
+    for part in existing.get("parts") or []:
         rel = str(part.get("path") or "")
         p_size = int(part.get("size") or 0)
         p_sha = str(part.get("sha256") or "").lower()
@@ -202,8 +238,54 @@ def copy_existing_parts(existing: dict[str, Any], clone_dir: Path, stage_dir: Pa
         shutil.copy2(src, dst)
 
 
-def run_git(args: list[str], cwd: Path, redact: str | None = None) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True)
+def git_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GCM_INTERACTIVE"] = "never"
+    return env
+
+
+def run_git(
+    args: list[str],
+    cwd: Path,
+    redact: str | None = None,
+    timeout: int = 180,
+    http_tuning: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    cmd = ["git"]
+    if http_tuning:
+        cmd.extend(
+            [
+                "-c",
+                "http.version=HTTP/1.1",
+                "-c",
+                "http.postBuffer=524288000",
+                "-c",
+                "http.connectTimeout=20",
+                "-c",
+                "http.lowSpeedLimit=1024",
+                "-c",
+                "http.lowSpeedTime=45",
+                "-c",
+                "core.compression=0",
+            ]
+        )
+    cmd.extend(args)
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=git_env(),
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        out = ((exc.stdout or "") + "\n" + (exc.stderr or "")).strip()
+        if redact:
+            out = out.replace(redact, "***")
+        raise RuntimeError(f"git {' '.join(args[:2])} timed out after {timeout}s: {out}")
     if proc.returncode != 0:
         msg = (proc.stdout + "\n" + proc.stderr).strip()
         if redact:
@@ -256,6 +338,11 @@ def main() -> int:
     github_token = os.environ.get("GITHUB_TOKEN", "").strip() or None
     gitee_token = os.environ.get("GITEE_TOKEN", "").strip()
     gitee_user = os.environ.get("GITEE_USER", args.gitee_owner).strip()
+    if not args.dry_run and not args.output_dir:
+        if not gitee_token:
+            raise RuntimeError("GITEE_TOKEN environment variable is required to push to Gitee.")
+        gitee_user = verify_gitee_token_login(gitee_token, gitee_user)
+
     public_gitee_url = f"https://gitee.com/{args.gitee_owner}/{args.gitee_repo}.git"
     push_gitee_url = (
         f"https://{urllib.parse.quote(gitee_user, safe='')}:{urllib.parse.quote(gitee_token, safe='')}@gitee.com/"
@@ -263,6 +350,49 @@ def main() -> int:
         if gitee_token
         else public_gitee_url
     )
+
+    # 1. Query all GitHub upstream releases first (fast & local inside GitHub Actions).
+    metas: dict[str, dict[str, Any] | None] = {}
+    for target in targets:
+        repo = str(target["repo"])
+        asset_name = str(target["asset_name"])
+        map_key = f"{repo}/{asset_name}"
+        try:
+            metas[map_key] = fetch_github_latest_asset(repo, asset_name, github_token)
+            m = metas[map_key]
+            assert m is not None
+            log(f"[UPSTREAM] {map_key}: tag={m['tag']} size={m['size']} sha256={m['sha256'][:12] if m['sha256'] else 'computed-on-dl'}")
+        except Exception as exc:
+            log(f"[WARN] Upstream query failed for {map_key}: {exc}")
+            metas[map_key] = None
+
+    # 2. Fast-path check via raw upstream_manifest.json (avoids slow git clone when unchanged or empty).
+    remote_doc: dict[str, Any] | None = None
+    remote_map: dict[str, dict[str, Any]] = {}
+    if not args.output_dir:
+        remote_doc = fetch_remote_gitee_manifest(args.gitee_owner, args.gitee_repo, args.gitee_branch)
+        if remote_doc:
+            for asset in remote_doc.get("assets") or []:
+                r_repo = str(asset.get("repo") or "")
+                r_name = str(asset.get("name") or "")
+                if r_repo and r_name:
+                    remote_map[f"{r_repo}/{r_name}"] = asset
+            if not args.force:
+                same_cfg = (
+                    list(remote_doc.get("fallback_mirrors") or []) == fallback_mirrors
+                    and int(remote_doc.get("chunk_size_bytes") or 0) == chunk_size
+                )
+                all_match = same_cfg and all(
+                    metas[f"{t['repo']}/{t['asset_name']}"] is not None
+                    and manifest_entry_matches(
+                        remote_map.get(f"{t['repo']}/{t['asset_name']}"),
+                        metas[f"{t['repo']}/{t['asset_name']}"] or {},
+                    )
+                    for t in targets
+                )
+                if all_match:
+                    log("[DONE] Remote Gitee upstream_manifest.json is already up to date. No download or push needed.")
+                    return 0
 
     with tempfile.TemporaryDirectory(prefix="dlss5-sync-") as tmp:
         tmp_path = Path(tmp)
@@ -273,38 +403,46 @@ def main() -> int:
         stage_dir.mkdir(parents=True, exist_ok=True)
 
         existing_map: dict[str, dict[str, Any]] = {}
-        existing_fallback: list[str] = []
-        if not args.output_dir:
-            clone_proc = subprocess.run(
-                ["git", "clone", "--depth", "1", "--branch", args.gitee_branch, public_gitee_url, str(clone_dir)],
-                capture_output=True,
-                text=True,
+        # Only clone existing Gitee repo if we might reuse an unchanged/preserved target from it.
+        need_clone = bool(remote_doc) and not args.output_dir and (
+            any(metas[f"{t['repo']}/{t['asset_name']}"] is None for t in targets)
+            or (
+                not args.force
+                and any(
+                    metas[f"{t['repo']}/{t['asset_name']}"] is not None
+                    and manifest_entry_matches(
+                        remote_map.get(f"{t['repo']}/{t['asset_name']}"),
+                        metas[f"{t['repo']}/{t['asset_name']}"] or {},
+                    )
+                    for t in targets
+                )
             )
-            if clone_proc.returncode == 0 and clone_dir.is_dir():
+        )
+        if need_clone:
+            try:
+                log(f"[INFO] Cloning existing Gitee mirror ({args.gitee_branch}) to reuse unchanged assets...")
+                run_git(
+                    ["clone", "--depth", "1", "--branch", args.gitee_branch, public_gitee_url, str(clone_dir)],
+                    tmp_path,
+                    timeout=90,
+                    http_tuning=True,
+                )
                 existing_map = load_existing_manifest(clone_dir)
-                try:
-                    old_doc = json.loads((clone_dir / "upstream_manifest.json").read_text(encoding="utf-8"))
-                    existing_fallback = list(old_doc.get("fallback_mirrors") or [])
-                except Exception:
-                    existing_fallback = []
-                print(f"[INFO] Loaded existing Gitee mirror manifest ({len(existing_map)} assets).")
-            else:
-                print("[INFO] No existing branch on Gitee mirror (initial sync).")
+                log(f"[INFO] Loaded existing Gitee mirror clone ({len(existing_map)} assets).")
+            except Exception as exc:
+                log(f"[WARN] Could not clone existing Gitee mirror ({exc}); will re-download all targets cleanly.")
 
         new_assets: list[dict[str, Any]] = []
-        changed = bool(args.force) or (existing_fallback != fallback_mirrors)
-
         for target in targets:
             key = str(target["key"])
             repo = str(target["repo"])
             asset_name = str(target["asset_name"])
             validate_mode = str(target.get("validate") or "")
             map_key = f"{repo}/{asset_name}"
+            meta = metas[map_key]
             existing = existing_map.get(map_key)
 
-            try:
-                meta = fetch_github_latest_asset(repo, asset_name, github_token)
-            except Exception as exc:
+            if meta is None:
                 if existing and can_reuse_existing_asset(
                     existing,
                     {
@@ -314,19 +452,19 @@ def main() -> int:
                     },
                     clone_dir,
                 ):
-                    print(f"[WARN] Upstream query failed for {map_key}: {exc}; preserving previous valid mirror.")
+                    log(f"[WARN] Preserving previous valid mirror for {map_key}.")
                     copy_existing_parts(existing, clone_dir, stage_dir)
                     new_assets.append(existing)
                     continue
-                raise
+                raise RuntimeError(f"Failed to query {map_key} and no valid previous mirror exists.")
 
             if not args.force and can_reuse_existing_asset(existing, meta, clone_dir):
-                print(f"[SKIP] {map_key} unchanged ({meta['tag']}, {meta['size']} bytes).")
+                log(f"[SKIP] {map_key} unchanged ({meta['tag']}, {meta['size']} bytes); reusing parts.")
                 copy_existing_parts(existing, clone_dir, stage_dir)
                 new_assets.append(existing)
                 continue
 
-            print(f"[SYNC] Downloading {map_key} ({meta['tag']}, {meta['size']} bytes)...")
+            log(f"[SYNC] Downloading {map_key} ({meta['tag']}, {meta['size']} bytes)...")
             dl_headers = {"Authorization": f"Bearer {github_token}"} if github_token else None
             payload = http_get_bytes(meta["browser_download_url"], headers=dl_headers, timeout=180, retries=3)
             if len(payload) != meta["size"]:
@@ -350,12 +488,7 @@ def main() -> int:
                     "parts": parts,
                 }
             )
-            changed = True
-            print(f"[OK] {map_key} split into {len(parts)} parts (sha256={actual_sha[:12]}...).")
-
-        if not changed and not args.output_dir:
-            print("[DONE] All upstream assets are already up to date on Gitee. No push needed.")
-            return 0
+            log(f"[OK] {map_key} split into {len(parts)} parts (sha256={actual_sha[:12]}...).")
 
         manifest = {
             "schema_version": 1,
@@ -370,11 +503,8 @@ def main() -> int:
         (stage_dir / "README.md").write_text(build_readme(manifest), encoding="utf-8")
 
         if args.dry_run or args.output_dir:
-            print(f"[DRY-RUN] Staged manifest and parts at {stage_dir}")
+            log(f"[DRY-RUN] Staged manifest and parts at {stage_dir}")
             return 0
-
-        if not gitee_token:
-            raise RuntimeError("GITEE_TOKEN environment variable is required to push to Gitee.")
 
         # Build a brand-new single-commit orphan repository so Gitee history never grows.
         run_git(["init", "-b", args.gitee_branch], stage_dir)
@@ -385,8 +515,29 @@ def main() -> int:
         commit_msg = f"chore(sync): update upstream mirror {manifest['generated_at']}"
         run_git(["commit", "-m", commit_msg], stage_dir)
         run_git(["remote", "add", "origin", push_gitee_url], stage_dir, redact=gitee_token)
-        run_git(["push", "--force", "origin", f"HEAD:{args.gitee_branch}"], stage_dir, redact=gitee_token)
-        print(f"[PUSHED] Updated {public_gitee_url} (orphan single commit, {len(new_assets)} assets).")
+
+        last_push_err: Exception | None = None
+        for attempt in range(1, 4):
+            try:
+                log(f"[PUSH] Pushing orphan single commit to {public_gitee_url} (attempt {attempt}/3)...")
+                run_git(
+                    ["push", "--force", "origin", f"HEAD:{args.gitee_branch}"],
+                    stage_dir,
+                    redact=gitee_token,
+                    timeout=180,
+                    http_tuning=True,
+                )
+                last_push_err = None
+                break
+            except Exception as exc:
+                last_push_err = exc
+                log(f"[WARN] Push attempt {attempt}/3 failed: {exc}")
+                if attempt < 3:
+                    time.sleep(5 * attempt)
+        if last_push_err is not None:
+            raise last_push_err
+
+        log(f"[PUSHED] Updated {public_gitee_url} (orphan single commit, {len(new_assets)} assets).")
         return 0
 
 
@@ -394,5 +545,5 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except Exception as exc:
-        print(f"[ERROR] {exc}", file=sys.stderr)
+        print(f"[ERROR] {exc}", file=sys.stderr, flush=True)
         raise SystemExit(1)

@@ -44,4 +44,4 @@ jobs:
           if [ "${{ inputs.force_sync }}" = "true" ]; then
             FORCE_FLAG="--force"
           fi
-          python3 sync_upstream.py --config upstream_targets.json $FORCE_FLAG
+          python3 -u sync_upstream.py --config upstream_targets.json $FORCE_FLAG
