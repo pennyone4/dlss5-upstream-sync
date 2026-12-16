@@ -259,15 +259,11 @@ def run_git(
                 "-c",
                 "http.version=HTTP/1.1",
                 "-c",
-                "http.postBuffer=524288000",
-                "-c",
                 "http.connectTimeout=20",
                 "-c",
                 "http.lowSpeedLimit=1024",
                 "-c",
                 "http.lowSpeedTime=45",
-                "-c",
-                "core.compression=0",
             ]
         )
     cmd.extend(args)
@@ -506,38 +502,66 @@ def main() -> int:
             log(f"[DRY-RUN] Staged manifest and parts at {stage_dir}")
             return 0
 
-        # Build a brand-new single-commit orphan repository so Gitee history never grows.
-        run_git(["init", "-b", args.gitee_branch], stage_dir)
+        # Build an orphan staging branch and push one small file per commit so each
+        # trans-Pacific HTTPS push to Gitee is small (2-7 MB compressed) and resilient,
+        # then atomically flip the target branch (0-byte ref update) for zero downtime.
+        staging_branch = "sync-staging"
+        run_git(["init", "-b", staging_branch], stage_dir)
         run_git(["config", "user.name", "DLSS5 Auto Sync"], stage_dir)
         run_git(["config", "user.email", "actions@users.noreply.github.com"], stage_dir)
         run_git(["config", "core.autocrlf", "false"], stage_dir)
-        run_git(["add", "--all"], stage_dir)
-        commit_msg = f"chore(sync): update upstream mirror {manifest['generated_at']}"
-        run_git(["commit", "-m", commit_msg], stage_dir)
         run_git(["remote", "add", "origin", push_gitee_url], stage_dir, redact=gitee_token)
 
-        last_push_err: Exception | None = None
-        for attempt in range(1, 4):
-            try:
-                log(f"[PUSH] Pushing orphan single commit to {public_gitee_url} (attempt {attempt}/3)...")
-                run_git(
-                    ["push", "--force", "origin", f"HEAD:{args.gitee_branch}"],
-                    stage_dir,
-                    redact=gitee_token,
-                    timeout=180,
-                    http_tuning=True,
-                )
-                last_push_err = None
-                break
-            except Exception as exc:
-                last_push_err = exc
-                log(f"[WARN] Push attempt {attempt}/3 failed: {exc}")
-                if attempt < 3:
-                    time.sleep(5 * attempt)
-        if last_push_err is not None:
-            raise last_push_err
+        def push_with_retry(refspec: str, force: bool, label: str, timeout: int = 180) -> None:
+            push_args = ["push", "--progress"]
+            if force:
+                push_args.append("--force")
+            push_args.extend(["origin", refspec])
+            last_err: Exception | None = None
+            for attempt in range(1, 4):
+                t0 = time.monotonic()
+                try:
+                    log(f"[PUSH] {label} (attempt {attempt}/3)...")
+                    proc = run_git(push_args, stage_dir, redact=gitee_token, timeout=timeout, http_tuning=True)
+                    elapsed = time.monotonic() - t0
+                    detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+                    tail = detail[-1] if detail else "ok"
+                    log(f"[PUSH OK] {label} in {elapsed:.1f}s ({tail})")
+                    return
+                except Exception as exc:
+                    last_err = exc
+                    log(f"[WARN] {label} attempt {attempt}/3 failed after {time.monotonic() - t0:.1f}s: {exc}")
+                    if attempt < 3:
+                        time.sleep(5 * attempt)
+            assert last_err is not None
+            raise last_err
 
-        log(f"[PUSHED] Updated {public_gitee_url} (orphan single commit, {len(new_assets)} assets).")
+        # Step 1: Tiny initial orphan commit (README.md) to verify push path fast.
+        run_git(["add", "README.md"], stage_dir)
+        run_git(["commit", "-m", f"chore(sync): init staging {manifest['generated_at']}"], stage_dir)
+        push_with_retry(f"HEAD:{staging_branch}", force=True, label="README.md (staging init)", timeout=90)
+
+        # Step 2: Commit & push each part individually (<= 7 MiB each).
+        for asset in new_assets:
+            for part in asset["parts"]:
+                rel = part["path"]
+                run_git(["add", rel], stage_dir)
+                run_git(["commit", "-m", f"chore(sync): add {rel}"], stage_dir)
+                push_with_retry(f"HEAD:{staging_branch}", force=False, label=rel, timeout=180)
+
+        # Step 3: Add upstream_manifest.json last, then atomically swap target branch.
+        run_git(["add", "upstream_manifest.json"], stage_dir)
+        run_git(["commit", "-m", f"chore(sync): publish upstream mirror {manifest['generated_at']}"], stage_dir)
+        push_with_retry(f"HEAD:{staging_branch}", force=False, label="upstream_manifest.json", timeout=90)
+        push_with_retry(f"HEAD:{args.gitee_branch}", force=True, label=f"atomic flip -> {args.gitee_branch}", timeout=90)
+
+        # Step 4: Clean up temporary staging branch (best effort).
+        try:
+            run_git(["push", "origin", f":{staging_branch}"], stage_dir, redact=gitee_token, timeout=60, http_tuning=True)
+        except Exception as exc:
+            log(f"[WARN] Could not delete temporary {staging_branch} branch (non-fatal): {exc}")
+
+        log(f"[PUSHED] Updated {public_gitee_url} ({len(new_assets)} assets, zero-downtime orphan swap).")
         return 0
 
 
